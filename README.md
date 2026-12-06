@@ -1,5 +1,7 @@
 # TraceGraph
 
+> **Live Interactive Demo:** https://tracegraph.682012ysh.top  ·  **60s Walkthrough Video:** [`docs/demo.mp4`](docs/demo.mp4)
+
 **Embedded causal codebase memory for AI coding agents — built on a single-file [Relate by Neo4j](https://relatedb.ai) (`.rl`) graph.**
 
 AI coding agents can read your current files, yet they start every session with amnesia: they cannot see **which 3-hop callers break when a helper changes**, **which files secretly co-change in Git history without importing each other**, or **which past production incident motivated a strange guard clause**.
