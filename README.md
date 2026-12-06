@@ -51,6 +51,11 @@ Watch the 60-second walkthrough video: [`docs/demo.mp4`](docs/demo.mp4)
 | :---: | :---: |
 | [docs/screenshots/03_cypher_console.png] | [docs/screenshots/04_hidden_coupling.png] |
 
+### Interactive Web Explorer Highlights
+- **3-Step Guided Demo (`▶ 3-Step Demo`)**: One-click walkthrough stepping judges through Blast Radius (`check_safe_alloc`), Causal Archaeology (`DEC-201 -> INC-1042`), and live Cypher 25 hidden co-change detection.
+- **Built-In Architecture Modal (`? How It Works`)**: Summarizes the 6-node / 11-edge causal schema and provides copy-paste `relate` CLI verification commands.
+- **Filterable Force Graph & Mobile Responsive UI**: Click legend pills to isolate node types, zoom/pan/fit with toggleable relationship labels, inspect any node to jump straight into Blast Radius or Why, and stream the 57s demo video directly at `/demo.mp4`.
+
 ## Setup and run
 
 **Prerequisites**: Python 3.10+ (zero external dependencies beyond `relate-db`).
