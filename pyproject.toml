@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tracegraph-relate"
+version = "0.1.0"
+description = "Embedded causal codebase memory for AI coding agents powered by Relate by Neo4j"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "relate-db>=1.5.0",
+]
+
+[project.scripts]
+tracegraph = "tracegraph.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tracegraph*"]
