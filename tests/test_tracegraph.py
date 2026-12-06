@@ -218,6 +218,25 @@ class TestTraceGraph(unittest.TestCase):
                 br_ts = store.blast_radius("formatPayload", max_hops=2)
                 self.assertIn("sendTelemetry", {c["name"] for c in br_ts["upstream_callers"]})
 
+    def test_cross_language_and_builtin_call_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "Gateway.java").write_text(
+                "public class Gateway {\n"
+                "    public String join(String a, String b) { return a + b; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "worker.py").write_text(
+                "def build_msg(parts):\n"
+                "    return ','.join(parts)\n",
+                encoding="utf-8",
+            )
+            with TraceGraphStore(":memory:") as store:
+                index_repository(repo, store, auto_causal=False)
+                br = store.blast_radius("Gateway.join", max_hops=2)
+                self.assertNotIn("build_msg", {c["name"] for c in br["upstream_callers"]})
+
     def test_incremental_indexing_and_git_hook(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"

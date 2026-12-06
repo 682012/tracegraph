@@ -500,28 +500,72 @@ def _mine_causal_from_history(
 # Call resolution helper (same-file & imported-file aware)
 # ---------------------------------------------------------------------------
 
+_LANG_FAMILY = {
+    "python": "python",
+    "java": "jvm",
+    "kotlin": "jvm",
+    "javascript": "js",
+    "typescript": "js",
+    "go": "go",
+    "dart": "dart",
+    "c": "c",
+    "cpp": "c",
+    "rust": "rust",
+}
+
+# Common stdlib/builtin method names that should NOT match globally across unrelated files
+# (still allowed when defined in the same file or an explicitly imported file).
+_NOISY_GLOBAL_CALLS = {
+    "join", "str", "int", "float", "bool", "list", "dict", "set", "tuple",
+    "push", "pop", "shift", "unshift", "add", "remove", "delete", "get", "put",
+    "keys", "values", "items", "split", "strip", "trim", "replace", "format",
+    "map", "filter", "reduce", "slice", "splice", "concat", "includes", "indexOf",
+    "find", "match", "test", "exec", "toString", "valueOf", "length", "size",
+    "clear", "close", "read", "write", "open", "send", "next", "prev", "click",
+    "run", "start", "stop", "init", "main", "update", "append", "extend",
+    "insert", "sort", "reverse", "copy", "clone", "equals", "hashCode",
+}
+
+
 def _resolve_call_target(
     caller_id: str,
     caller_file: str,
     callee_name: str,
     symbol_by_short_name: dict[str, list[str]],
     imported_files_by_file: dict[str, set[str]],
+    file_languages: dict[str, str] | None = None,
 ) -> str | None:
     targets = list(dict.fromkeys(t for t in symbol_by_short_name.get(callee_name, []) if t != caller_id))
     if not targets:
         return None
-    if len(targets) == 1:
-        return targets[0]
-    # Prefer same file
+
+    # Filter to compatible language family (e.g. Python->Python, Java<->Kotlin, JS<->TS)
+    if file_languages:
+        caller_fam = _LANG_FAMILY.get(file_languages.get(caller_file, ""), "")
+        if caller_fam:
+            compat = []
+            for t in targets:
+                t_file = t.split("::", 1)[0]
+                t_fam = _LANG_FAMILY.get(file_languages.get(t_file, ""), "")
+                if not t_fam or t_fam == caller_fam:
+                    compat.append(t)
+            targets = compat
+            if not targets:
+                return None
+
+    # 1. Prefer same file
     same_file = [t for t in targets if t.startswith(f"{caller_file}::")]
     if len(same_file) == 1:
         return same_file[0]
-    # Prefer imported files
+    # 2. Prefer explicitly imported files
     imp_files = imported_files_by_file.get(caller_file, set())
     if imp_files:
         in_imports = [t for t in targets if t.split("::", 1)[0] in imp_files]
         if len(in_imports) == 1:
             return in_imports[0]
+    # 3. Global unique fallback (skip noisy builtin/stdlib method names)
+    if len(targets) == 1 and callee_name not in _NOISY_GLOBAL_CALLS:
+        return targets[0]
     return None
 
 
@@ -531,17 +575,20 @@ def _resolve_call_target(
 
 def _load_existing_graph_symbols(
     store: TraceGraphStore,
-) -> tuple[set[str], dict[str, str], dict[str, list[dict[str, Any]]], dict[str, list[str]]]:
+) -> tuple[set[str], dict[str, str], dict[str, str], dict[str, list[dict[str, Any]]], dict[str, list[str]]]:
     """Load existing File and Symbol lookup tables from Relate for incremental resolution."""
     known_files: set[str] = set()
+    file_langs: dict[str, str] = {}
     module_to_path: dict[str, str] = {}
     symbols_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
     symbol_by_short: dict[str, list[str]] = defaultdict(list)
 
     for r in store.execute("MATCH (f:File) RETURN f.path AS path, f.language AS lang")[0]:
         p = r["path"]
+        lang = r.get("lang") or ""
         known_files.add(p)
-        register_file_module_keys(p, r.get("lang") or "", module_to_path)
+        file_langs[p] = lang
+        register_file_module_keys(p, lang, module_to_path)
 
     for r in store.execute(
         "MATCH (s:Symbol) RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file_path AS fp"
@@ -554,7 +601,7 @@ def _load_existing_graph_symbols(
         if r["id"] not in symbol_by_short[r["name"]]:
             symbol_by_short[r["name"]].append(r["id"])
 
-    return known_files, module_to_path, symbols_by_file, symbol_by_short
+    return known_files, file_langs, module_to_path, symbols_by_file, symbol_by_short
 
 
 def _recompute_co_changes_from_store(store: TraceGraphStore) -> int:
@@ -653,9 +700,10 @@ def index_repository(
 
     if use_incremental:
         # Seed lookup tables with already-indexed files/symbols (excluding deleted/re-indexed ones)
-        ex_files, ex_mod_map, ex_syms_by_file, ex_sym_short = _load_existing_graph_symbols(store)
+        ex_files, ex_file_langs, ex_mod_map, ex_syms_by_file, ex_sym_short = _load_existing_graph_symbols(store)
         stale = deleted_files | (target_rel_files or set())
         known_files = ex_files - stale
+        file_languages.update({k: v for k, v in ex_file_langs.items() if k not in stale})
         module_to_path.update({k: v for k, v in ex_mod_map.items() if v not in stale})
         for fp, slist in ex_syms_by_file.items():
             if fp not in stale:
@@ -793,7 +841,12 @@ def index_repository(
             caller_file = caller_id.split("::", 1)[0]
             for callee_name, weight in counter.items():
                 target_sid = _resolve_call_target(
-                    caller_id, caller_file, callee_name, symbol_by_short_name, imported_files_by_file
+                    caller_id,
+                    caller_file,
+                    callee_name,
+                    symbol_by_short_name,
+                    imported_files_by_file,
+                    file_languages=file_languages,
                 )
                 if target_sid:
                     store.conn.execute(
