@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -1262,6 +1263,18 @@ def serve_ui(db_path: str, host: str = "127.0.0.1", port: int = 8765) -> None:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif parsed.path == "/demo.mp4":
+                mp4_path = Path(__file__).resolve().parent.parent / "docs" / "demo.mp4"
+                if mp4_path.exists():
+                    data = mp4_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Disposition", "inline; filename=tracegraph_demo.mp4")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self._send_json({"error": "demo.mp4 not found"}, 404)
             elif parsed.path == "/api/overview":
                 self._send_json(store.get_overview())
             elif parsed.path == "/api/graph":
