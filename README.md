@@ -1,6 +1,6 @@
 # TraceGraph
 
-> **Live Interactive Demo:** https://tracegraph.682012ysh.top  ·  **60s Walkthrough Video:** [`docs/demo.mp4`](docs/demo.mp4)
+> **Live Interactive Demo:** https://tracegraph.682012ysh.top  ·  **60s Walkthrough Video:** [Watch on Vimeo](https://vimeo.com/1253034887) · [Direct MP4](https://tracegraph.682012ysh.top/demo.mp4) ([`docs/demo.mp4`](docs/demo.mp4))
 
 **Embedded causal codebase memory for AI coding agents — built on a single-file [Relate by Neo4j](https://relatedb.ai) (`.rl`) graph.**
 
@@ -41,7 +41,7 @@ Before an AI agent (or engineer) edits a function or file, vector search only re
 
 ## Visual Tour & Demo
 
-Watch the 60-second walkthrough video: [`docs/demo.mp4`](docs/demo.mp4)
+Watch the 60-second walkthrough video: [Vimeo](https://vimeo.com/1253034887) · [Direct MP4](https://tracegraph.682012ysh.top/demo.mp4) · [`docs/demo.mp4`](docs/demo.mp4)
 
 | Blast Radius Analysis (`check_safe_alloc`) | Causal Archaeology (`DEC -> INC -> Symbol`) |
 | :---: | :---: |
@@ -95,10 +95,20 @@ relate --database data/sample_tracegraph.rl --read-only --mode envelope \
   "MATCH (d:Decision)-[:ADDRESSED]->(i:Incident)-[:RAISED_IN]->(s:Symbol) RETURN d.id, i.id, i.severity, s.name, d.agent"
 ```
 
-### 4. Index any local Git repository into your own `.rl` file
+### 4. Index any local Git repository (multi-language, incremental & Git hook)
+
+Supports **Python, Kotlin, Java, Go, Dart, TypeScript, and JavaScript** with zero external parser dependencies, plus automatic Git history causal mining (`fix:` / `revert:` / `hotfix:` / `ADR` / `DECISION`).
 
 ```bash
+# Full index + automatic Git causal mining (Incident & Decision chains)
 python3 -m tracegraph index . --db data/self_tracegraph.rl
+
+# Fast incremental index (only scans git diff + new commits since last HEAD)
+python3 -m tracegraph index . --db data/self_tracegraph.rl --incremental
+
+# One-command post-commit Git hook for silent background updates
+python3 -m tracegraph install-hook . --db data/self_tracegraph.rl
+
 python3 -m tracegraph overview --db data/self_tracegraph.rl
 ```
 

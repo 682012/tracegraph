@@ -1,16 +1,25 @@
-"""Git history + Python AST + Temporal Co-Change indexer into Relate (.rl)."""
+"""Multi-language AST/Symbol + Git history + Temporal Co-Change + Causal Miner into Relate (.rl)."""
 
 from __future__ import annotations
 
-import ast
 import os
+import re
+import shlex
+import stat
 import subprocess
+import sys
 from collections import Counter, defaultdict
 from itertools import combinations
 from pathlib import Path
 from typing import Any
 
-from .store import TraceGraphStore
+from .parsers import (
+    EXT_LANG,
+    parse_source_file,
+    register_file_module_keys,
+    resolve_import_target,
+)
+from .store import TraceGraphStore, _utc_now
 
 IGNORE_DIRS = {
     ".git",
@@ -23,110 +32,113 @@ IGNORE_DIRS = {
     ".mypy_cache",
     ".pytest_cache",
     ".tox",
+    ".gradle",
+    ".dart_tool",
+    ".idea",
+    "target",
+    "out",
 }
 
-EXT_LANG = {
-    ".py": "python",
-    ".js": "javascript",
-    ".ts": "typescript",
-    ".tsx": "typescript",
-    ".rs": "rust",
-    ".go": "go",
-    ".cpp": "cpp",
-    ".c": "c",
-}
+HOOK_START = "# >>> tracegraph-post-commit >>>"
+HOOK_END = "# <<< tracegraph-post-commit <<<"
+
+_FIX_PREFIX_RE = re.compile(r"^(?:fix|hotfix|bugfix|revert)(?:\([^)]*\))?!?:\s*", re.IGNORECASE)
+_FIX_KEYWORDS = (
+    "fix", "bug", "patch", "hotfix", "revert", "race", "deadlock",
+    "crash", "oom", "panic", "regression", "leak", "corrupt",
+)
+_DECISION_COMMIT_RE = re.compile(r"\b(?:adr|decision|rfc)\b|^(?:arch|architecture)(?:\([^)]*\))?:", re.IGNORECASE)
+_RATIONALE_HINT_RE = re.compile(r"\b(?:because|due to|root cause|instead of|prevent|avoid|trade-?off|rationale)\b", re.IGNORECASE)
 
 
-class _PySymbolVisitor(ast.NodeVisitor):
-    """Extract classes, functions, methods, imports, and call references from Python AST."""
+# ---------------------------------------------------------------------------
+# Git helpers
+# ---------------------------------------------------------------------------
 
-    def __init__(self, rel_path: str) -> None:
-        self.rel_path = rel_path
-        self.symbols: list[dict[str, Any]] = []
-        self.imports: set[str] = set()
-        self.calls_by_symbol: dict[str, Counter[str]] = defaultdict(Counter)
-        self._scope: list[str] = []
-
-    def _current_symbol_id(self) -> str | None:
-        return self._scope[-1] if self._scope else None
-
-    def visit_Import(self, node: ast.Import) -> None:
-        for alias in node.names:
-            self.imports.add(alias.name)
-        self.generic_visit(node)
-
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if node.module:
-            self.imports.add(node.module)
-        self.generic_visit(node)
-
-    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        sid = f"{self.rel_path}::{node.name}"
-        self.symbols.append(
-            {
-                "id": sid,
-                "name": node.name,
-                "kind": "class",
-                "file_path": self.rel_path,
-                "start_line": node.lineno,
-                "end_line": getattr(node, "end_lineno", node.lineno),
-                "signature": f"class {node.name}",
-                "summary": (ast.get_docstring(node) or "").splitlines()[0] if ast.get_docstring(node) else "",
-            }
-        )
-        self._scope.append(sid)
-        self.generic_visit(node)
-        self._scope.pop()
-
-    def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        parent = self._scope[-1] if self._scope else None
-        if parent and "::" in parent:
-            cls_part = parent.split("::", 1)[1]
-            qname = f"{cls_part}.{node.name}"
-            kind = "method"
-        else:
-            qname = node.name
-            kind = "function"
-        sid = f"{self.rel_path}::{qname}"
-        args = [a.arg for a in node.args.args]
-        sig = f"{'async ' if isinstance(node, ast.AsyncFunctionDef) else ''}def {qname}({', '.join(args)})"
-        self.symbols.append(
-            {
-                "id": sid,
-                "name": qname,
-                "kind": kind,
-                "file_path": self.rel_path,
-                "start_line": node.lineno,
-                "end_line": getattr(node, "end_lineno", node.lineno),
-                "signature": sig,
-                "summary": (ast.get_docstring(node) or "").splitlines()[0] if ast.get_docstring(node) else "",
-            }
-        )
-        self._scope.append(sid)
-        self.generic_visit(node)
-        self._scope.pop()
-
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._visit_func(node)
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._visit_func(node)
-
-    def visit_Call(self, node: ast.Call) -> None:
-        caller = self._current_symbol_id()
-        if caller:
-            callee_name = None
-            if isinstance(node.func, ast.Name):
-                callee_name = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                callee_name = node.func.attr
-            if callee_name:
-                self.calls_by_symbol[caller][callee_name] += 1
-        self.generic_visit(node)
+def _git_head_commit(repo_path: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    h = proc.stdout.strip()
+    return h or None
 
 
-def _parse_git_log(repo_path: Path, max_commits: int = 80) -> list[dict[str, Any]]:
-    """Extract commits and file-level numstat from git log."""
+def _git_commit_exists(repo_path: Path, commit_hash: str) -> bool:
+    if not commit_hash:
+        return False
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "cat-file", "-e", f"{commit_hash}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _git_changed_files(repo_path: Path, base_commit: str) -> tuple[set[str], set[str]]:
+    """Return (changed_or_added_files, deleted_files) since base_commit including working tree."""
+    changed: set[str] = set()
+    deleted: set[str] = set()
+
+    # 1. Committed diff base_commit..HEAD
+    proc = subprocess.run(
+        ["git", "-C", str(repo_path), "diff", "--name-status", f"{base_commit}..HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        for line in proc.stdout.splitlines():
+            parts = line.split("\t")
+            if not parts:
+                continue
+            status = parts[0]
+            if status.startswith("R") and len(parts) >= 3:
+                deleted.add(parts[1])
+                changed.add(parts[2])
+            elif status == "D" and len(parts) >= 2:
+                deleted.add(parts[1])
+            elif len(parts) >= 2:
+                changed.add(parts[1])
+
+    # 2. Uncommitted working tree changes (staged, unstaged, untracked)
+    proc_st = subprocess.run(
+        ["git", "-C", str(repo_path), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc_st.returncode == 0:
+        for line in proc_st.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            xy = line[:2]
+            path_part = line[3:].strip()
+            if " -> " in path_part:
+                old_p, new_p = path_part.split(" -> ", 1)
+                deleted.add(old_p.strip('"'))
+                changed.add(new_p.strip('"'))
+            elif "D" in xy:
+                deleted.add(path_part.strip('"'))
+            else:
+                changed.add(path_part.strip('"'))
+
+    # A file re-added after delete counts as changed, not deleted
+    deleted -= changed
+    return changed, deleted
+
+
+def _parse_git_log(
+    repo_path: Path,
+    max_commits: int = 80,
+    since_commit: str | None = None,
+) -> list[dict[str, Any]]:
+    """Extract commits (including body) and file-level numstat from git log."""
     cmd = [
         "git",
         "-C",
@@ -134,32 +146,48 @@ def _parse_git_log(repo_path: Path, max_commits: int = 80) -> list[dict[str, Any
         "log",
         f"-n{max_commits}",
         "--numstat",
-        "--format=@@COMMIT@@%H|%h|%an|%aI|%s",
+        "--format=@@COMMIT@@%H|%h|%an|%aI|%s%n@@BODY_START@@%n%b%n@@BODY_END@@",
     ]
+    if since_commit:
+        cmd.append(f"{since_commit}..HEAD")
+
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         return []
 
     commits: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
+    in_body = False
+    body_lines: list[str] = []
+
     for line in proc.stdout.splitlines():
         if line.startswith("@@COMMIT@@"):
-            if cur:
+            if cur is not None:
+                cur["body"] = "\n".join(body_lines).strip()
                 commits.append(cur)
+            body_lines = []
+            in_body = False
             parts = line[len("@@COMMIT@@") :].split("|", 4)
             if len(parts) == 5:
                 h, sh, author, ts, msg = parts
                 low = msg.lower()
-                is_fix = any(k in low for k in ("fix", "bug", "patch", "hotfix", "revert", "race", "deadlock", "crash"))
+                is_fix = bool(_FIX_PREFIX_RE.match(msg)) or any(k in low for k in _FIX_KEYWORDS)
                 cur = {
                     "hash": h,
                     "short_hash": sh,
                     "author": author,
                     "timestamp": ts,
                     "message": msg,
+                    "body": "",
                     "is_fix": is_fix,
                     "files": [],
                 }
+        elif line == "@@BODY_START@@":
+            in_body = True
+        elif line == "@@BODY_END@@":
+            in_body = False
+        elif in_body:
+            body_lines.append(line)
         elif cur is not None and "\t" in line:
             parts = line.split("\t")
             if len(parts) == 3:
@@ -167,72 +195,557 @@ def _parse_git_log(repo_path: Path, max_commits: int = 80) -> list[dict[str, Any
                 adds = int(add_s) if add_s.isdigit() else 0
                 dels = int(del_s) if del_s.isdigit() else 0
                 cur["files"].append({"path": fpath, "additions": adds, "deletions": dels})
-    if cur:
+
+    if cur is not None:
+        cur["body"] = "\n".join(body_lines).strip()
         commits.append(cur)
     return commits
 
 
-def index_repository(repo_path: str | Path, store: TraceGraphStore, max_commits: int = 80) -> dict[str, Any]:
-    """Index a local repository's files, AST symbols, calls, imports, git commits, and co-change coupling."""
-    root = Path(repo_path).resolve()
-    files: list[dict[str, Any]] = []
-    all_symbols: list[dict[str, Any]] = []
-    symbol_by_short_name: dict[str, list[str]] = defaultdict(list)
-    file_imports: dict[str, set[str]] = {}
-    calls_by_symbol: dict[str, Counter[str]] = {}
-    tests_found: list[dict[str, Any]] = []
+# ---------------------------------------------------------------------------
+# Causal history miner (Git fix/revert/hotfix/ADR commits + ADR Markdown docs)
+# ---------------------------------------------------------------------------
 
-    module_to_path: dict[str, str] = {}
+def _classify_incident(message: str, body: str) -> tuple[str, str]:
+    """Return (error_type, severity) inferred from commit message/body."""
+    text = f"{message}\n{body}".lower()
+    if text.startswith("revert") or "revert:" in text or "regression" in text:
+        return "RevertRegression", "high"
+    if any(k in text for k in ("deadlock", "race", "livelock", "concurrency")):
+        return "ConcurrencyRace", "critical"
+    if any(k in text for k in ("oom", "out of memory", "memory leak", "leak")):
+        return "MemoryError", "critical"
+    if any(k in text for k in ("crash", "panic", "segfault", "nullpointer", "npe", "anr")):
+        return "CrashError", "high"
+    if any(k in text for k in ("security", "cve", "vuln", "auth bypass")):
+        return "SecurityIncident", "critical"
+    if "hotfix" in text:
+        return "HotfixIncident", "critical"
+    return "BugFix", "medium"
 
+
+def _match_symbols_for_text(
+    text: str,
+    touched_files: list[str],
+    symbols_by_file: dict[str, list[dict[str, Any]]],
+    all_symbol_by_short: dict[str, list[str]],
+) -> list[str]:
+    """Find best matching symbol IDs for a commit or ADR document."""
+    matched: list[str] = []
+    # 1. Prefer symbols from touched_files explicitly mentioned in text
+    for fp in touched_files:
+        for sym in symbols_by_file.get(fp, []):
+            short = sym["name"].split(".")[-1]
+            if len(short) >= 4 and re.search(rf"\b{re.escape(short)}\b", text):
+                if sym["id"] not in matched:
+                    matched.append(sym["id"])
+    # 2. Fallback: first function/method (or any symbol) in each touched file
+    if not matched:
+        for fp in touched_files:
+            file_syms = symbols_by_file.get(fp, [])
+            preferred = [s for s in file_syms if s["kind"] in ("function", "method")]
+            pick = preferred[0] if preferred else (file_syms[0] if file_syms else None)
+            if pick and pick["id"] not in matched:
+                matched.append(pick["id"])
+            if len(matched) >= 3:
+                break
+    # 3. For docs without touched_files, match unique short symbol names mentioned in text
+    if not matched and not touched_files:
+        for short, sids in all_symbol_by_short.items():
+            if len(short) >= 5 and len(sids) == 1 and re.search(rf"\b{re.escape(short)}\b", text):
+                if sids[0] not in matched:
+                    matched.append(sids[0])
+                if len(matched) >= 5:
+                    break
+    return matched[:5]
+
+
+def _extract_adr_markdown_docs(root: Path, target_files: set[str] | None = None) -> list[dict[str, Any]]:
+    """Scan ADR / DECISION Markdown files and extract structured Decision records."""
+    docs: list[dict[str, Any]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")]
         for fname in sorted(filenames):
-            ext = Path(fname).suffix.lower()
-            if ext not in EXT_LANG:
+            if not fname.lower().endswith(".md"):
                 continue
             fpath = Path(dirpath) / fname
             rel = fpath.relative_to(root).as_posix()
+            if target_files is not None and rel not in target_files:
+                continue
+            rel_low = rel.lower()
+            name_low = fname.lower()
+            is_adr = (
+                "/adr/" in f"/{rel_low}"
+                or name_low.startswith("adr")
+                or "decision" in name_low
+            )
+            if not is_adr:
+                continue
             try:
-                src = fpath.read_text(encoding="utf-8", errors="ignore")
+                content = fpath.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            loc = len(src.splitlines())
-            files.append({"path": rel, "language": EXT_LANG[ext], "loc": loc})
+            if not content.strip():
+                continue
 
-            if ext == ".py":
-                mod_name = rel[:-3].replace("/", ".")
-                if mod_name.endswith(".__init__"):
-                    mod_name = mod_name[:-9]
-                module_to_path[mod_name] = rel
-                module_to_path[Path(rel).stem] = rel
-                try:
-                    tree = ast.parse(src, filename=rel)
-                except SyntaxError:
-                    continue
-                visitor = _PySymbolVisitor(rel)
-                visitor.visit(tree)
-                for sym in visitor.symbols:
-                    all_symbols.append(sym)
-                    short = sym["name"].split(".")[-1]
-                    symbol_by_short_name[short].append(sym["id"])
-                    symbol_by_short_name[sym["name"]].append(sym["id"])
-                    if Path(rel).name.startswith("test_") and sym["name"].split(".")[-1].startswith("test_"):
-                        tests_found.append(
-                            {
-                                "id": f"TEST::{sym['id']}",
-                                "name": sym["name"],
-                                "file_path": rel,
-                                "symbol_id": sym["id"],
-                                "status": "pass",
-                            }
-                        )
-                file_imports[rel] = visitor.imports
-                calls_by_symbol.update(visitor.calls_by_symbol)
+            # Parse title from first H1 heading or filename
+            title_m = re.search(r"^#\s+(.+)$", content, re.MULTILINE)
+            title = title_m.group(1).strip() if title_m else f"ADR: {fpath.stem}"
 
-    known_files = {f["path"] for f in files}
+            # Extract Rationale / Context / Decision sections
+            rationale = ""
+            trade_offs = ""
+            sec_m = re.search(
+                r"^##+\s*(?:Decision|Rationale|Context)\b[^\n]*\n([\s\S]*?)(?=^##+\s|\Z)",
+                content,
+                re.MULTILINE | re.IGNORECASE,
+            )
+            if sec_m:
+                rationale = " ".join(line.strip() for line in sec_m.group(1).splitlines() if line.strip())[:320]
+            if not rationale:
+                non_headings = [ln.strip() for ln in content.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+                rationale = " ".join(non_headings)[:320]
 
-    # Write static structure inside a Relate transaction
+            trade_m = re.search(
+                r"^##+\s*(?:Consequences|Trade-?offs|Risks)\b[^\n]*\n([\s\S]*?)(?=^##+\s|\Z)",
+                content,
+                re.MULTILINE | re.IGNORECASE,
+            )
+            if trade_m:
+                trade_offs = " ".join(line.strip() for line in trade_m.group(1).splitlines() if line.strip())[:240]
+
+            slug = re.sub(r"[^A-Za-z0-9]+", "-", fpath.stem).strip("-").upper()[:24] or "ADR"
+            docs.append(
+                {
+                    "id": f"DEC-DOC-{slug}",
+                    "title": title[:140],
+                    "rationale": rationale or f"Architectural decision documented in {rel}.",
+                    "trade_offs": trade_offs,
+                    "rel_path": rel,
+                    "raw_text": content,
+                }
+            )
+    return docs
+
+
+def _mine_causal_from_history(
+    store: TraceGraphStore,
+    root: Path,
+    commits: list[dict[str, Any]],
+    symbols_by_file: dict[str, list[dict[str, Any]]],
+    symbol_by_short_name: dict[str, list[str]],
+    known_files: set[str],
+    adr_filter: set[str] | None = None,
+) -> tuple[int, int]:
+    """Automatically mine Incident & Decision causal chains from Git commits and ADR docs."""
+    mined_incidents = 0
+    mined_decisions = 0
+    now = _utc_now()
+
+    for c in commits:
+        msg = c["message"]
+        body = c.get("body", "")
+        full_text = f"{msg}\n{body}".strip()
+        touched = [f["path"] for f in c["files"] if f["path"] in known_files]
+        matched_syms = _match_symbols_for_text(full_text, touched, symbols_by_file, symbol_by_short_name)
+
+        # 1. Fix / Hotfix / Revert / Bug commits -> Incident (+ Decision when rationale/revert/hotfix)
+        if c["is_fix"]:
+            inc_id = f"INC-GIT-{c['short_hash'].upper()}"
+            error_type, severity = _classify_incident(msg, body)
+            root_cause = (body.splitlines()[0].strip() if body else msg)[:280]
+            store.conn.execute(
+                """
+                MERGE (i:Incident {id: $id})
+                SET i.title = $title,
+                    i.error_type = $error_type,
+                    i.root_cause = $root_cause,
+                    i.severity = $severity,
+                    i.stack_trace = $stack_trace,
+                    i.status = 'resolved',
+                    i.created_at = $created_at
+                """,
+                {
+                    "id": inc_id,
+                    "title": msg[:140],
+                    "error_type": error_type,
+                    "root_cause": root_cause,
+                    "severity": severity,
+                    "stack_trace": f"git:{c['short_hash']} ({c['author']})",
+                    "created_at": c["timestamp"] or now,
+                },
+            )
+            store.conn.execute(
+                """
+                MATCH (i:Incident {id: $iid}), (c:Commit {hash: $hash})
+                MERGE (i)-[:CAUSED_BY]->(c)
+                """,
+                {"iid": inc_id, "hash": c["hash"]},
+            )
+            for sid in matched_syms:
+                store.conn.execute(
+                    """
+                    MATCH (i:Incident {id: $iid}), (s:Symbol {id: $sid})
+                    MERGE (i)-[:RAISED_IN]->(s)
+                    """,
+                    {"iid": inc_id, "sid": sid},
+                )
+            mined_incidents += 1
+
+            # Also synthesize a paired Decision if it's a revert/hotfix or explains rationale
+            if error_type in ("RevertRegression", "HotfixIncident", "ConcurrencyRace") or _RATIONALE_HINT_RE.search(full_text):
+                dec_id = f"DEC-GIT-{c['short_hash'].upper()}"
+                rationale = (body if body else msg)[:320]
+                store.conn.execute(
+                    """
+                    MERGE (d:Decision {id: $id})
+                    SET d.title = $title,
+                        d.rationale = $rationale,
+                        d.trade_offs = $trade_offs,
+                        d.agent = 'git-history-miner',
+                        d.confidence = 0.85,
+                        d.created_at = $created_at
+                    """,
+                    {
+                        "id": dec_id,
+                        "title": f"Auto-mined fix: {msg[:120]}",
+                        "rationale": rationale,
+                        "trade_offs": f"Mined from commit {c['short_hash']} touching {len(touched)} file(s).",
+                        "created_at": c["timestamp"] or now,
+                    },
+                )
+                store.conn.execute(
+                    """
+                    MATCH (d:Decision {id: $did}), (i:Incident {id: $iid})
+                    MERGE (d)-[:ADDRESSED]->(i)
+                    """,
+                    {"did": dec_id, "iid": inc_id},
+                )
+                for sid in matched_syms:
+                    store.conn.execute(
+                        """
+                        MATCH (d:Decision {id: $did}), (s:Symbol {id: $sid})
+                        MERGE (d)-[:MODIFIED_SYMBOL]->(s)
+                        """,
+                        {"did": dec_id, "sid": sid},
+                    )
+                mined_decisions += 1
+
+        # 2. ADR / DECISION / RFC / arch commits -> Decision
+        elif _DECISION_COMMIT_RE.search(msg):
+            dec_id = f"DEC-GIT-{c['short_hash'].upper()}"
+            store.conn.execute(
+                """
+                MERGE (d:Decision {id: $id})
+                SET d.title = $title,
+                    d.rationale = $rationale,
+                    d.trade_offs = $trade_offs,
+                    d.agent = 'git-history-miner',
+                    d.confidence = 0.88,
+                    d.created_at = $created_at
+                """,
+                {
+                    "id": dec_id,
+                    "title": msg[:140],
+                    "rationale": (body if body else msg)[:320],
+                    "trade_offs": f"Mined from architectural commit {c['short_hash']}.",
+                    "created_at": c["timestamp"] or now,
+                },
+            )
+            for sid in matched_syms:
+                store.conn.execute(
+                    """
+                    MATCH (d:Decision {id: $did}), (s:Symbol {id: $sid})
+                    MERGE (d)-[:MODIFIED_SYMBOL]->(s)
+                    """,
+                    {"did": dec_id, "sid": sid},
+                )
+            mined_decisions += 1
+
+    # 3. ADR / DECISION Markdown documents -> Decision
+    for doc in _extract_adr_markdown_docs(root, target_files=adr_filter):
+        store.conn.execute(
+            """
+            MERGE (d:Decision {id: $id})
+            SET d.title = $title,
+                d.rationale = $rationale,
+                d.trade_offs = $trade_offs,
+                d.agent = 'adr-doc-miner',
+                d.confidence = 0.92,
+                d.created_at = $created_at
+            """,
+            {
+                "id": doc["id"],
+                "title": doc["title"],
+                "rationale": doc["rationale"],
+                "trade_offs": doc["trade_offs"] or f"Documented in {doc['rel_path']}.",
+                "created_at": now,
+            },
+        )
+        mentioned_syms = _match_symbols_for_text(doc["raw_text"], [], symbols_by_file, symbol_by_short_name)
+        for sid in mentioned_syms:
+            store.conn.execute(
+                """
+                MATCH (d:Decision {id: $did}), (s:Symbol {id: $sid})
+                MERGE (d)-[:MODIFIED_SYMBOL]->(s)
+                """,
+                {"did": doc["id"], "sid": sid},
+            )
+        mined_decisions += 1
+
+    return mined_incidents, mined_decisions
+
+
+# ---------------------------------------------------------------------------
+# Call resolution helper (same-file & imported-file aware)
+# ---------------------------------------------------------------------------
+
+def _resolve_call_target(
+    caller_id: str,
+    caller_file: str,
+    callee_name: str,
+    symbol_by_short_name: dict[str, list[str]],
+    imported_files_by_file: dict[str, set[str]],
+) -> str | None:
+    targets = list(dict.fromkeys(t for t in symbol_by_short_name.get(callee_name, []) if t != caller_id))
+    if not targets:
+        return None
+    if len(targets) == 1:
+        return targets[0]
+    # Prefer same file
+    same_file = [t for t in targets if t.startswith(f"{caller_file}::")]
+    if len(same_file) == 1:
+        return same_file[0]
+    # Prefer imported files
+    imp_files = imported_files_by_file.get(caller_file, set())
+    if imp_files:
+        in_imports = [t for t in targets if t.split("::", 1)[0] in imp_files]
+        if len(in_imports) == 1:
+            return in_imports[0]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Main Repository Indexer (Full & Incremental)
+# ---------------------------------------------------------------------------
+
+def _load_existing_graph_symbols(
+    store: TraceGraphStore,
+) -> tuple[set[str], dict[str, str], dict[str, list[dict[str, Any]]], dict[str, list[str]]]:
+    """Load existing File and Symbol lookup tables from Relate for incremental resolution."""
+    known_files: set[str] = set()
+    module_to_path: dict[str, str] = {}
+    symbols_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    symbol_by_short: dict[str, list[str]] = defaultdict(list)
+
+    for r in store.execute("MATCH (f:File) RETURN f.path AS path, f.language AS lang")[0]:
+        p = r["path"]
+        known_files.add(p)
+        register_file_module_keys(p, r.get("lang") or "", module_to_path)
+
+    for r in store.execute(
+        "MATCH (s:Symbol) RETURN s.id AS id, s.name AS name, s.kind AS kind, s.file_path AS fp"
+    )[0]:
+        fp = r.get("fp") or ""
+        symbols_by_file[fp].append({"id": r["id"], "name": r["name"], "kind": r.get("kind") or "function"})
+        short = r["name"].split(".")[-1]
+        if r["id"] not in symbol_by_short[short]:
+            symbol_by_short[short].append(r["id"])
+        if r["id"] not in symbol_by_short[r["name"]]:
+            symbol_by_short[r["name"]].append(r["id"])
+
+    return known_files, module_to_path, symbols_by_file, symbol_by_short
+
+
+def _recompute_co_changes_from_store(store: TraceGraphStore) -> int:
+    """Recompute CO_CHANGED edges accurately from persisted Commit-[:MODIFIED]->File edges."""
+    rows, _, _ = store.execute(
+        """
+        MATCH (c:Commit)-[:MODIFIED]->(f:File)
+        RETURN c.hash AS hash, collect(DISTINCT f.path) AS files
+        """
+    )
+    file_commit_counts: Counter[str] = Counter()
+    pair_counts: Counter[tuple[str, str]] = Counter()
+    for r in rows:
+        touched = sorted(set(r.get("files") or []))
+        for fp in touched:
+            file_commit_counts[fp] += 1
+        if 2 <= len(touched) <= 15:
+            for a, b in combinations(touched, 2):
+                pair_counts[(a, b)] += 1
+
+    co_change_edges = 0
+    for (a, b), cnt in pair_counts.items():
+        if cnt >= 2:
+            denom = min(file_commit_counts[a], file_commit_counts[b]) or 1
+            coupling = round(cnt / denom, 3)
+            store.conn.execute(
+                """
+                MATCH (fa:File {path: $a}), (fb:File {path: $b})
+                MERGE (fa)-[r:CO_CHANGED]->(fb)
+                SET r.count = $cnt, r.coupling = $coupling
+                """,
+                {"a": a, "b": b, "cnt": int(cnt), "coupling": coupling},
+            )
+            co_change_edges += 1
+    return co_change_edges
+
+
+def index_repository(
+    repo_path: str | Path,
+    store: TraceGraphStore,
+    max_commits: int = 80,
+    incremental: bool = False,
+    auto_causal: bool = True,
+) -> dict[str, Any]:
+    """Index a local Git repository into Relate (.rl) with multi-language parsing, incremental diff, and causal mining."""
+    root = Path(repo_path).resolve()
+    head_commit = _git_head_commit(root)
+    meta = store.get_index_meta()
+    last_commit = (meta or {}).get("last_commit") or None
+
+    use_incremental = (
+        incremental
+        and bool(last_commit)
+        and bool(head_commit)
+        and _git_commit_exists(root, last_commit)
+    )
+
+    deleted_files: set[str] = set()
+    target_rel_files: set[str] | None = None
+    adr_filter: set[str] | None = None
+
+    if use_incremental and last_commit and head_commit:
+        changed_all, deleted_all = _git_changed_files(root, last_commit)
+        if last_commit == head_commit and not changed_all and not deleted_all:
+            return {
+                "repo": str(root),
+                "mode": "incremental",
+                "up_to_date": True,
+                "head_commit": head_commit,
+                "last_commit": last_commit,
+                "files_indexed": 0,
+                "files_deleted": 0,
+                "symbols_indexed": 0,
+                "import_edges": 0,
+                "call_edges": 0,
+                "test_edges": 0,
+                "commits_indexed": 0,
+                "co_change_edges": 0,
+                "mined_incidents": 0,
+                "mined_decisions": 0,
+            }
+        deleted_files = {p for p in deleted_all if Path(p).suffix.lower() in EXT_LANG}
+        target_rel_files = {p for p in changed_all if Path(p).suffix.lower() in EXT_LANG}
+        adr_filter = {p for p in changed_all if p.lower().endswith(".md")}
+
+    files: list[dict[str, Any]] = []
+    all_symbols: list[dict[str, Any]] = []
+    symbols_by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    symbol_by_short_name: dict[str, list[str]] = defaultdict(list)
+    file_imports: dict[str, set[str]] = {}
+    file_languages: dict[str, str] = {}
+    calls_by_symbol: dict[str, Counter[str]] = {}
+    tests_found: list[dict[str, Any]] = []
+    module_to_path: dict[str, str] = {}
+    known_files: set[str] = set()
+
+    if use_incremental:
+        # Seed lookup tables with already-indexed files/symbols (excluding deleted/re-indexed ones)
+        ex_files, ex_mod_map, ex_syms_by_file, ex_sym_short = _load_existing_graph_symbols(store)
+        stale = deleted_files | (target_rel_files or set())
+        known_files = ex_files - stale
+        module_to_path.update({k: v for k, v in ex_mod_map.items() if v not in stale})
+        for fp, slist in ex_syms_by_file.items():
+            if fp not in stale:
+                symbols_by_file[fp].extend(slist)
+                for s in slist:
+                    short = s["name"].split(".")[-1]
+                    if s["id"] not in symbol_by_short_name[short]:
+                        symbol_by_short_name[short].append(s["id"])
+                    if s["id"] not in symbol_by_short_name[s["name"]]:
+                        symbol_by_short_name[s["name"]].append(s["id"])
+
+        scan_paths = [root / rel for rel in sorted(target_rel_files or set()) if (root / rel).is_file()]
+    else:
+        scan_paths = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")]
+            for fname in sorted(filenames):
+                if Path(fname).suffix.lower() in EXT_LANG:
+                    scan_paths.append(Path(dirpath) / fname)
+
+    for fpath in scan_paths:
+        ext = fpath.suffix.lower()
+        lang = EXT_LANG.get(ext)
+        if not lang:
+            continue
+        rel = fpath.relative_to(root).as_posix()
+        try:
+            src = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        loc = len(src.splitlines())
+        files.append({"path": rel, "language": lang, "loc": loc})
+        known_files.add(rel)
+        file_languages[rel] = lang
+        register_file_module_keys(rel, lang, module_to_path)
+
+        parsed = parse_source_file(rel, lang, src)
+        for sym in parsed.symbols:
+            all_symbols.append(sym)
+            symbols_by_file[rel].append(sym)
+            short = sym["name"].split(".")[-1]
+            if sym["id"] not in symbol_by_short_name[short]:
+                symbol_by_short_name[short].append(sym["id"])
+            if sym["id"] not in symbol_by_short_name[sym["name"]]:
+                symbol_by_short_name[sym["name"]].append(sym["id"])
+        file_imports[rel] = parsed.imports
+        calls_by_symbol.update(parsed.calls_by_symbol)
+        tests_found.extend(parsed.tests)
+
+    # Write static structure + Git history + causal chains inside a Relate transaction
     try:
+        # Clean deleted files in incremental mode
+        for del_fp in deleted_files:
+            store.conn.execute(
+                """
+                MATCH (f:File {path: $p})
+                OPTIONAL MATCH (f)-[:DEFINES]->(s:Symbol)
+                DETACH DELETE s, f
+                """,
+                {"p": del_fp},
+            )
+
+        # Clean stale outgoing IMPORTS / CALLS / removed Symbols on re-indexed files
+        if use_incremental and files:
+            new_sids_by_file: dict[str, set[str]] = defaultdict(set)
+            for sym in all_symbols:
+                new_sids_by_file[sym["file_path"]].add(sym["id"])
+            for f in files:
+                fp = f["path"]
+                store.conn.execute(
+                    "MATCH (f:File {path: $p})-[r:IMPORTS]->() DELETE r",
+                    {"p": fp},
+                )
+                store.conn.execute(
+                    "MATCH (f:File {path: $p})-[:DEFINES]->(s:Symbol)-[r:CALLS]->() DELETE r",
+                    {"p": fp},
+                )
+                # Remove symbols that no longer exist in this file
+                existing_syms = store.execute(
+                    "MATCH (f:File {path: $p})-[:DEFINES]->(s:Symbol) RETURN s.id AS id",
+                    {"p": fp},
+                )[0]
+                keep_ids = new_sids_by_file.get(fp, set())
+                for row in existing_syms:
+                    if row["id"] not in keep_ids:
+                        store.conn.execute(
+                            "MATCH (s:Symbol {id: $sid}) DETACH DELETE s",
+                            {"sid": row["id"]},
+                        )
+
         for f in files:
             store.conn.execute(
                 """
@@ -258,10 +771,13 @@ def index_repository(repo_path: str | Path, store: TraceGraphStore, max_commits:
 
         # File -> File IMPORTS
         import_edges = 0
-        for rel, mods in file_imports.items():
-            for mod in mods:
-                target = module_to_path.get(mod) or module_to_path.get(mod.split(".")[-1])
+        imported_files_by_file: dict[str, set[str]] = defaultdict(set)
+        for rel, imps in file_imports.items():
+            lang = file_languages.get(rel, "")
+            for imp in imps:
+                target = resolve_import_target(rel, imp, lang, known_files, module_to_path)
                 if target and target != rel and target in known_files:
+                    imported_files_by_file[rel].add(target)
                     store.conn.execute(
                         """
                         MATCH (a:File {path: $src}), (b:File {path: $dst})
@@ -274,16 +790,19 @@ def index_repository(repo_path: str | Path, store: TraceGraphStore, max_commits:
         # Symbol -> Symbol CALLS
         call_edges = 0
         for caller_id, counter in calls_by_symbol.items():
+            caller_file = caller_id.split("::", 1)[0]
             for callee_name, weight in counter.items():
-                targets = symbol_by_short_name.get(callee_name, [])
-                if len(targets) == 1 and targets[0] != caller_id:
+                target_sid = _resolve_call_target(
+                    caller_id, caller_file, callee_name, symbol_by_short_name, imported_files_by_file
+                )
+                if target_sid:
                     store.conn.execute(
                         """
                         MATCH (a:Symbol {id: $src}), (b:Symbol {id: $dst})
                         MERGE (a)-[r:CALLS]->(b)
                         SET r.weight = $w
                         """,
-                        {"src": caller_id, "dst": targets[0], "w": int(weight)},
+                        {"src": caller_id, "dst": target_sid, "w": int(weight)},
                     )
                     call_edges += 1
 
@@ -311,7 +830,11 @@ def index_repository(repo_path: str | Path, store: TraceGraphStore, max_commits:
                         test_edges += 1
 
         # Git commits + temporal chain + co-change coupling
-        commits = _parse_git_log(root, max_commits=max_commits)
+        commits = _parse_git_log(
+            root,
+            max_commits=max_commits,
+            since_commit=last_commit if use_incremental else None,
+        )
         file_commit_counts: Counter[str] = Counter()
         pair_counts: Counter[tuple[str, str]] = Counter()
 
@@ -352,7 +875,7 @@ def index_repository(repo_path: str | Path, store: TraceGraphStore, max_commits:
                         """,
                         {"hash": c["hash"], "fp": fp, "adds": fobj["additions"], "dels": fobj["deletions"]},
                     )
-            if 2 <= len(touched) <= 15:
+            if not use_incremental and 2 <= len(touched) <= 15:
                 for a, b in combinations(sorted(set(touched)), 2):
                     pair_counts[(a, b)] += 1
 
@@ -367,22 +890,50 @@ def index_repository(repo_path: str | Path, store: TraceGraphStore, max_commits:
                     """,
                     {"prev": prev_hash, "cur": c["hash"]},
                 )
-
-        co_change_edges = 0
-        for (a, b), cnt in pair_counts.items():
-            if cnt >= 2:
-                denom = min(file_commit_counts[a], file_commit_counts[b]) or 1
-                coupling = round(cnt / denom, 3)
+            elif use_incremental and last_commit and c["hash"] != last_commit:
+                # Stitch oldest new commit onto previous HEAD
                 store.conn.execute(
                     """
-                    MATCH (fa:File {path: $a}), (fb:File {path: $b})
-                    MERGE (fa)-[r:CO_CHANGED]->(fb)
-                    SET r.count = $cnt, r.coupling = $coupling
+                    MATCH (prev:Commit {hash: $prev}), (cur:Commit {hash: $cur})
+                    MERGE (prev)-[:PRECEDES]->(cur)
                     """,
-                    {"a": a, "b": b, "cnt": int(cnt), "coupling": coupling},
+                    {"prev": last_commit, "cur": c["hash"]},
                 )
-                co_change_edges += 1
 
+        if use_incremental:
+            co_change_edges = _recompute_co_changes_from_store(store) if commits else 0
+        else:
+            co_change_edges = 0
+            for (a, b), cnt in pair_counts.items():
+                if cnt >= 2:
+                    denom = min(file_commit_counts[a], file_commit_counts[b]) or 1
+                    coupling = round(cnt / denom, 3)
+                    store.conn.execute(
+                        """
+                        MATCH (fa:File {path: $a}), (fb:File {path: $b})
+                        MERGE (fa)-[r:CO_CHANGED]->(fb)
+                        SET r.count = $cnt, r.coupling = $coupling
+                        """,
+                        {"a": a, "b": b, "cnt": int(cnt), "coupling": coupling},
+                    )
+                    co_change_edges += 1
+
+        # Automatic causal mining from Git commits & ADR Markdown docs
+        mined_incidents = 0
+        mined_decisions = 0
+        if auto_causal:
+            mined_incidents, mined_decisions = _mine_causal_from_history(
+                store=store,
+                root=root,
+                commits=commits,
+                symbols_by_file=symbols_by_file,
+                symbol_by_short_name=symbol_by_short_name,
+                known_files=known_files,
+                adr_filter=adr_filter if use_incremental else None,
+            )
+
+        mode = "incremental" if use_incremental else "full"
+        store.set_index_meta(str(root), head_commit, mode=mode)
         store.conn.commit()
         store.flush()
     except Exception:
@@ -391,13 +942,88 @@ def index_repository(repo_path: str | Path, store: TraceGraphStore, max_commits:
 
     return {
         "repo": str(root),
+        "mode": mode,
+        "up_to_date": False,
+        "head_commit": head_commit,
+        "previous_commit": last_commit,
         "files_indexed": len(files),
+        "files_deleted": len(deleted_files),
         "symbols_indexed": len(all_symbols),
         "import_edges": import_edges,
         "call_edges": call_edges,
         "test_edges": test_edges,
         "commits_indexed": len(commits),
         "co_change_edges": co_change_edges,
+        "mined_incidents": mined_incidents,
+        "mined_decisions": mined_decisions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Git post-commit Hook Installer
+# ---------------------------------------------------------------------------
+
+def install_git_hook(
+    repo_path: str | Path,
+    db_path: str | Path = "data/tracegraph.rl",
+    uninstall: bool = False,
+) -> dict[str, Any]:
+    """Install or uninstall a silent background post-commit Git hook for incremental indexing."""
+    root = Path(repo_path).resolve()
+    git_dir = root / ".git"
+    if not git_dir.exists():
+        raise ValueError(f"Not a Git repository: {root}")
+    hooks_dir = git_dir / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_file = hooks_dir / "post-commit"
+
+    existing = hook_file.read_text(encoding="utf-8") if hook_file.exists() else ""
+    block_re = re.compile(
+        rf"\n?{re.escape(HOOK_START)}[\s\S]*?{re.escape(HOOK_END)}\n?",
+        re.MULTILINE,
+    )
+    cleaned = block_re.sub("\n", existing)
+
+    if uninstall:
+        if hook_file.exists():
+            if cleaned.strip() in ("", "#!/bin/sh", "#!/usr/bin/env bash"):
+                hook_file.unlink()
+                return {"action": "uninstalled", "hook_path": str(hook_file), "removed_file": True}
+            hook_file.write_text(cleaned.rstrip() + "\n", encoding="utf-8")
+            return {"action": "uninstalled", "hook_path": str(hook_file), "removed_file": False}
+        return {"action": "noop", "hook_path": str(hook_file), "removed_file": False}
+
+    db_abs = Path(db_path)
+    if not db_abs.is_absolute():
+        db_abs = (root / db_abs).resolve()
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    py_exe = sys.executable or "python3"
+    snippet = "\n".join(
+        [
+            HOOK_START,
+            f"PYTHONPATH={shlex.quote(str(pkg_root))}${{PYTHONPATH:+:$PYTHONPATH}} \\",
+            f"  {shlex.quote(py_exe)} -m tracegraph index {shlex.quote(str(root))} \\",
+            f"  --db {shlex.quote(str(db_abs))} --incremental >/dev/null 2>&1 &",
+            HOOK_END,
+        ]
+    )
+
+    if not cleaned.strip():
+        new_content = f"#!/bin/sh\n\n{snippet}\n"
+    else:
+        new_content = cleaned.rstrip() + "\n\n" + snippet + "\n"
+
+    hook_file.write_text(new_content, encoding="utf-8")
+    current_mode = hook_file.stat().st_mode
+    hook_file.chmod(current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    return {
+        "action": "installed",
+        "hook_path": str(hook_file),
+        "repo": str(root),
+        "db_path": str(db_abs),
+        "executable": os.access(hook_file, os.X_OK),
     }
 
 

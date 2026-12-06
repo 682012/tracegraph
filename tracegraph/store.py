@@ -54,6 +54,38 @@ class TraceGraphStore:
         if not self.read_only:
             self.conn.flush()
 
+    def get_index_meta(self) -> dict[str, Any] | None:
+        """Return persisted repository indexing metadata (last HEAD commit, mode, timestamp)."""
+        rows, _, _ = self.execute(
+            """
+            MATCH (m:IndexMeta {id: 'repo_meta'})
+            RETURN m.repo_root AS repo_root, m.last_commit AS last_commit,
+                   m.indexed_at AS indexed_at, m.mode AS mode
+            LIMIT 1
+            """
+        )
+        return rows[0] if rows else None
+
+    def set_index_meta(self, repo_root: str, last_commit: str | None, mode: str = "full") -> dict[str, Any]:
+        """Persist repository indexing metadata inside the .rl store."""
+        now = _utc_now()
+        self.conn.execute(
+            """
+            MERGE (m:IndexMeta {id: 'repo_meta'})
+            SET m.repo_root = $repo_root,
+                m.last_commit = $last_commit,
+                m.indexed_at = $indexed_at,
+                m.mode = $mode
+            """,
+            {
+                "repo_root": str(repo_root),
+                "last_commit": last_commit or "",
+                "indexed_at": now,
+                "mode": mode,
+            },
+        )
+        return {"repo_root": str(repo_root), "last_commit": last_commit or "", "indexed_at": now, "mode": mode}
+
     def get_overview(self) -> dict[str, Any]:
         """Return graph topology counts, risk hotspots, and recent causal activity."""
         labels = ["File", "Symbol", "Commit", "Incident", "Decision", "Test"]
@@ -133,6 +165,7 @@ class TraceGraphStore:
             "hotspots": hotspots,
             "recent_incidents": incidents,
             "recent_decisions": decisions,
+            "index_meta": self.get_index_meta(),
         }
 
     def blast_radius(self, target: str, max_hops: int = 3) -> dict[str, Any]:

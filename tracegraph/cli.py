@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 
-from .indexer import index_repository, seed_realistic_demo
+from .indexer import index_repository, install_git_hook, seed_realistic_demo
 from .mcp_server import serve_stdio
 from .store import TraceGraphStore
 from .web_ui import serve_ui
@@ -27,6 +27,13 @@ def main(argv: list[str] | None = None) -> int:
     p_idx.add_argument("repo", help="Path to local git repository")
     p_idx.add_argument("--db", default="data/tracegraph.rl", help="Path to .rl store file")
     p_idx.add_argument("--max-commits", type=int, default=80)
+    p_idx.add_argument("--incremental", action="store_true", help="Only scan git diff changes and new commits since last indexed HEAD")
+    p_idx.add_argument("--no-auto-causal", action="store_true", help="Disable automatic Incident/Decision mining from Git commits and ADR docs")
+
+    p_hook = sub.add_parser("install-hook", help="Install (or uninstall) a silent post-commit Git hook for incremental updates")
+    p_hook.add_argument("repo", nargs="?", default=".", help="Path to local git repository (default: .)")
+    p_hook.add_argument("--db", default="data/tracegraph.rl", help="Path to .rl store file")
+    p_hook.add_argument("--uninstall", action="store_true", help="Remove the TraceGraph post-commit hook block")
 
     p_seed = sub.add_parser("demo-seed", help="Generate the sample causal graph in a .rl file")
     p_seed.add_argument("--db", default="data/sample_tracegraph.rl")
@@ -85,10 +92,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "mcp":
         serve_stdio(args.db)
         return 0
+    if args.cmd == "install-hook":
+        _print_json(install_git_hook(args.repo, args.db, uninstall=args.uninstall))
+        return 0
 
     with TraceGraphStore(args.db) as store:
         if args.cmd == "index":
-            _print_json(index_repository(args.repo, store, max_commits=args.max_commits))
+            _print_json(
+                index_repository(
+                    args.repo,
+                    store,
+                    max_commits=args.max_commits,
+                    incremental=args.incremental,
+                    auto_causal=not args.no_auto_causal,
+                )
+            )
         elif args.cmd == "demo-seed":
             _print_json(seed_realistic_demo(store))
         elif args.cmd == "overview":
