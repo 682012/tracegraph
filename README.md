@@ -37,6 +37,18 @@ Before an AI agent (or engineer) edits a function or file, vector search only re
 
 ---
 
+## Visual Tour & Demo
+
+Watch the 60-second walkthrough video: [`docs/demo.mp4`](docs/demo.mp4)
+
+| Blast Radius Analysis (`check_safe_alloc`) | Causal Archaeology (`DEC -> INC -> Symbol`) |
+| :---: | :---: |
+| [docs/screenshots/01_blast_radius.png] | [docs/screenshots/02_causal_why.png] |
+
+| Live Cypher 25 Console (1.2 ms) | Hidden Temporal Co-Change Coupling |
+| :---: | :---: |
+| [docs/screenshots/03_cypher_console.png] | [docs/screenshots/04_hidden_coupling.png] |
+
 ## Setup and run
 
 **Prerequisites**: Python 3.10+ (zero external dependencies beyond `relate-db`).
