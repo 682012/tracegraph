@@ -59,7 +59,7 @@ def _git_head_commit(repo_path: Path) -> str | None:
     proc = subprocess.run(
         ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         check=False,
     )
     if proc.returncode != 0:
@@ -74,7 +74,7 @@ def _git_commit_exists(repo_path: Path, commit_hash: str) -> bool:
     proc = subprocess.run(
         ["git", "-C", str(repo_path), "cat-file", "-e", f"{commit_hash}^{{commit}}"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         check=False,
     )
     return proc.returncode == 0
@@ -89,7 +89,7 @@ def _git_changed_files(repo_path: Path, base_commit: str) -> tuple[set[str], set
     proc = subprocess.run(
         ["git", "-C", str(repo_path), "diff", "--name-status", f"{base_commit}..HEAD"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         check=False,
     )
     if proc.returncode == 0:
@@ -110,7 +110,7 @@ def _git_changed_files(repo_path: Path, base_commit: str) -> tuple[set[str], set
     proc_st = subprocess.run(
         ["git", "-C", str(repo_path), "status", "--porcelain"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8", errors="replace",
         check=False,
     )
     if proc_st.returncode == 0:
@@ -151,7 +151,7 @@ def _parse_git_log(
     if since_commit:
         cmd.append(f"{since_commit}..HEAD")
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if proc.returncode != 0:
         return []
 
