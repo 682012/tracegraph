@@ -1,0 +1,27 @@
+name: TraceGraph CI (Tianyi 16C)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pytest-tianyi:
+    runs-on: [self-hosted, Windows, X64, tianyi]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup venv & Run pytest
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path .venv)) { python -m venv .venv }
+          & .venv\Scripts\python.exe -m pip install --upgrade pip
+          & .venv\Scripts\python.exe -m pip install -e . pytest
+          & .venv\Scripts\python.exe -m pytest -q
